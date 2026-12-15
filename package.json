@@ -1,0 +1,40 @@
+{
+  "name": "bunker",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Шутер «Бункер»: окно рабочего стола поверх тех же файлов, что и index.html",
+  "main": "electron/main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --win portable"
+  },
+  "devDependencies": {
+    "electron": "^33.2.1",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "dev.bunker.game",
+    "productName": "Bunker",
+    "asar": true,
+    "npmRebuild": false,
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "index.html",
+      "css/**/*",
+      "js/**/*",
+      "electron/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        "portable"
+      ],
+      "signAndEditExecutable": false
+    },
+    "portable": {
+      "artifactName": "Bunker-${version}-portable.exe"
+    }
+  }
+}
