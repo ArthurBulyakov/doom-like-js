@@ -6,6 +6,11 @@
   var game = new Doom.Game(canvas);
   window.game = game;
 
+  if (new URLSearchParams(location.search).get('desktop') === '1') {
+    var desk = document.getElementById('hint-desktop');
+    if (desk) desk.hidden = false;
+  }
+
   var screenStart = document.getElementById('screen-start');
   var screenDead = document.getElementById('screen-dead');
   var screenWon = document.getElementById('screen-won');

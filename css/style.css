@@ -90,6 +90,8 @@ h1.good { color: var(--ok); letter-spacing: 0.04em; font-size: 36px; }
   width: min(320px, 100%);
 }
 
+.controls li[hidden] { display: none; }
+
 .controls li {
   display: flex;
   gap: 12px;
