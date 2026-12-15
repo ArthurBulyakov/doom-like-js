@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Бункер — браузерный шутер</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%2312100e'/%3E%3Crect x='4' y='4' width='8' height='8' fill='%23c4473a'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <div id="stage">
+    <canvas id="view" width="480" height="378"></canvas>
+
+    <div id="screen-start" class="screen">
+      <div class="panel">
+        <p class="kicker">Уровень 1</p>
+        <h1>Бункер</h1>
+        <p class="lead">Один уровень. Дойдите до зелёного рубильника.</p>
+        <ul class="controls">
+          <li><span>WASD</span> движение</li>
+          <li><span>Мышь</span> обзор, захват указателя</li>
+          <li><span>Стрелки</span> обзор с клавиатуры</li>
+          <li><span>ЛКМ или Пробел</span> выстрел</li>
+          <li><span>E</span> дверь и рубильник</li>
+          <li><span>Tab</span> карта</li>
+        </ul>
+        <button type="button" id="btn-start">Начать</button>
+      </div>
+    </div>
+
+    <div id="screen-dead" class="screen" hidden>
+      <div class="panel">
+        <h1 class="bad">Вы погибли</h1>
+        <p>Убийства: <strong id="dead-kills">0</strong></p>
+        <p>Время: <strong id="dead-time">0:00</strong></p>
+        <button type="button" id="btn-restart-dead">Заново</button>
+        <p class="fine">Клавиша R — заново</p>
+      </div>
+    </div>
+
+    <div id="screen-won" class="screen" hidden>
+      <div class="panel">
+        <h1 class="good">Уровень пройден</h1>
+        <p>Убийства: <strong id="won-kills">0</strong></p>
+        <p>Время: <strong id="won-time">0:00</strong></p>
+        <button type="button" id="btn-restart-won">Ещё раз</button>
+        <p class="fine">Клавиша R — заново</p>
+      </div>
+    </div>
+  </div>
+  <noscript><p>Нужен JavaScript: игра рисуется на Canvas.</p></noscript>
+
+  <script src="js/util.js"></script>
+  <script src="js/audio.js"></script>
+  <script src="js/input.js"></script>
+  <script src="js/textures.js"></script>
+  <script src="js/sprites.js"></script>
+  <script src="js/level.js"></script>
+  <script src="js/ray.js"></script>
+  <script src="js/world.js"></script>
+  <script src="js/render.js"></script>
+  <script src="js/game.js"></script>
+  <script src="js/main.js"></script>
+</body>
+</html>
