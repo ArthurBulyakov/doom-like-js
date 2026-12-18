@@ -1,0 +1,1084 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<title>Бункер — шутер в стиле DOOM</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:Arial,Helvetica,sans-serif;color:#eee}
+  #wrap{position:relative;width:100vw;height:100vh;display:flex;align-items:center;justify-content:center}
+  canvas{display:block;image-rendering:pixelated;image-rendering:crisp-edges;background:#000;cursor:crosshair}
+  #hudText{position:absolute;left:12px;top:8px;font-size:14px;color:#ccc;text-shadow:1px 1px 2px #000;pointer-events:none;opacity:.8}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c" width="800" height="500"></canvas><div id="hudText"></div></div>
+<script>
+(function(){
+"use strict";
+// ===================== Базовые настройки =====================
+const W = 800, H = 500;          // размер игрового экрана
+const HUD = 72;                 // высота нижней панели
+const VH = H - HUD;             // высота области 3D-вида
+const TEX = 64;                 // размер текстур
+const FOV_PLANE = 0.66;         // половина ширины плоскости камеры (FOV ~66°)
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const screenImg = ctx.createImageData(W, H);
+const buf32 = new Uint32Array(screenImg.data.buffer);
+const zbuf = new Float32Array(W);
+
+function fitCanvas(){
+  const s = Math.min(window.innerWidth / W, window.innerHeight / H);
+  canvas.style.width = Math.floor(W * s) + 'px';
+  canvas.style.height = Math.floor(H * s) + 'px';
+}
+window.addEventListener('resize', fitCanvas); fitCanvas();
+
+// Псевдослучайный генератор с зерном (чтобы текстуры были одинаковыми при каждом запуске)
+function rng(seed){ let s = seed >>> 0; return function(){ s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; }; }
+const clamp = (v,a,b)=> v<a?a:(v>b?b:v);
+
+// ===================== Процедурные текстуры стен =====================
+// Каждая текстура — массив Uint32 (цвет в формате ABGR, как в ImageData на little-endian)
+function pack(r,g,b){ return (255<<24) | (clamp(b|0,0,255)<<16) | (clamp(g|0,0,255)<<8) | clamp(r|0,0,255); }
+function unpack(c){ return [c & 255, (c >> 8) & 255, (c >> 16) & 255]; }
+
+function texBrick(){
+  const t = new Uint32Array(TEX*TEX), r = rng(11);
+  for(let y=0;y<TEX;y++) for(let x=0;x<TEX;x++){
+    const row = Math.floor(y/16), off = (row%2)*16;
+    const bx = (x+off)%32;
+    let R,G,B;
+    if (y%16===0 || bx===0){ R=70;G=66;B=62; }            // швы раствора
+    else { const n = r()*30-15; const shade = (y%16<3)?12:0; R=125+n+shade; G=52+n*0.6; B=40+n*0.5; }
+    t[y*TEX+x]=pack(R,G,B);
+  }
+  return t;
+}
+function texMetal(){
+  const t = new Uint32Array(TEX*TEX), r = rng(22);
+  for(let y=0;y<TEX;y++) for(let x=0;x<TEX;x++){
+    let v = 95 + r()*14 - 7;
+    if (x%32<2 || y%32<2) v = 45;                           // стыки панелей
+    else if (x%32===2 || y%32===2) v += 30;                 // блик по краю
+    const dx=(x%32)-4, dy=(y%32)-4, dx2=(x%32)-27, dy2=(y%32)-27;
+    if (dx*dx+dy*dy<5 || dx2*dx2+dy2*dy2<5 || dx*dx+dy2*dy2<5 || dx2*dx2+dy*dy<5) v = 150; // заклёпки
+    if (y>28 && y<36) v = (y<30||y>34)? 60 : 110 + ((x>>2)%2)*20;  // горизонтальная полоса
+    t[y*TEX+x]=pack(v*0.85, v*0.95, v*1.1);
+  }
+  return t;
+}
+function texStone(){
+  const t = new Uint32Array(TEX*TEX), r = rng(33);
+  const noise=[]; for(let i=0;i<TEX*TEX;i++) noise.push(r());
+  for(let y=0;y<TEX;y++) for(let x=0;x<TEX;x++){
+    const row=Math.floor(y/21), off=(row%2)*16;
+    const edge = (y%21<2) || ((x+off)%32<2);
+    let n = 0; for(let k=0;k<3;k++) n += noise[((y+k)%TEX)*TEX + ((x+k*3)%TEX)];
+    let v = 90 + n*18;
+    if (edge) v = 40;
+    t[y*TEX+x]=pack(v*1.02, v*0.98, v*0.88);
+  }
+  return t;
+}
+function texTech(){
+  const t = new Uint32Array(TEX*TEX), r = rng(44);
+  for(let y=0;y<TEX;y++) for(let x=0;x<TEX;x++){
+    let R=60+r()*8, G=64+r()*8, B=70+r()*8;
+    if (x%16<1){ R=35;G=38;B=42; }
+    // светящиеся индикаторы
+    if (y>=10 && y<16 && (x%16)>=5 && (x%16)<=11){ const on=((x>>4)+(y>>4))%3===0; R=on?60:20; G=on?230:90; B=on?90:30; }
+    if (y>=44 && y<50 && (x%32)>=6 && (x%32)<=26){ R=220;G=150;B=30; if(((x>>1)%2)===0){R*=0.6;G*=0.6;B*=0.6;} }
+    if (y%64<2){ R=30;G=30;B=34; }
+    t[y*TEX+x]=pack(R,G,B);
+  }
+  return t;
+}
+function texExit(){
+  const t = new Uint32Array(TEX*TEX), r = rng(55);
+  for(let y=0;y<TEX;y++) for(let x=0;x<TEX;x++){
+    let R=40+r()*6,G=45+r()*6,B=42+r()*6;
+    const border = x<6 || x>57 || y<6;
+    if (border){ R=25;G=90;B=35; }
+    // вертикальные светящиеся полосы двери
+    if (!border && x>14 && x<50 && Math.abs(x-32)>2){ const s = 0.55+0.45*Math.sin(y*0.2); R=20*s; G=200*s; B=70*s; if (x%8<2){R*=0.5;G*=0.5;B*=0.5;} }
+    t[y*TEX+x]=pack(R,G,B);
+  }
+  return t;
+}
+const WALL_TEX = { '1': texBrick(), '2': texMetal(), '3': texStone(), '4': texTech(), 'X': texExit() };
+const WALL_CHARS = '1234X';
+
+// Цвета пола и потолка по уровням + цвет тумана
+const LEVEL_STYLE = [
+  { ceil:[40,36,40], floor:[78,66,52], fog:[18,14,14], fogDist:11 },
+  { ceil:[30,34,46], floor:[60,62,66], fog:[12,14,20], fogDist:16 },
+  { ceil:[26,30,30], floor:[52,58,54], fog:[8,12,12], fogDist:10 },
+];
+
+// ===================== Процедурные спрайты =====================
+// Спрайт хранится как {w,h,data:Uint32Array}, альфа 0 — прозрачный пиксель (значение 0)
+function makeSprite(w,h,draw){
+  const cv = document.createElement('canvas'); cv.width=w; cv.height=h;
+  const c = cv.getContext('2d'); draw(c);
+  const d = c.getImageData(0,0,w,h).data;
+  const out = new Uint32Array(w*h);
+  for(let i=0;i<w*h;i++){
+    const a = d[i*4+3];
+    out[i] = a < 128 ? 0 : ((255<<24) | (d[i*4+2]<<16) | (d[i*4+1]<<8) | d[i*4]);
+  }
+  return {w,h,data:out};
+}
+function ellipse(c,x,y,rx,ry,fill,stroke){ c.beginPath(); c.ellipse(x,y,rx,ry,0,0,Math.PI*2); if(fill){c.fillStyle=fill;c.fill();} if(stroke){c.strokeStyle=stroke;c.lineWidth=1.5;c.stroke();} }
+
+// Обычный враг — бурый демон
+function demonSprite(frame){
+  return makeSprite(48,64,c=>{
+    const step = frame===1 ? 3 : 0;
+    // ноги
+    c.fillStyle='#4a2a18'; c.fillRect(14,46,8,16-step); c.fillRect(26,46,8,13+step);
+    c.fillStyle='#2a160c'; c.fillRect(12,60-step,11,4); c.fillRect(25,57+step,11,4);
+    // руки
+    c.fillStyle='#6b3a22'; c.fillRect(4,24,8,20); c.fillRect(36,24,8,20);
+    c.fillStyle='#d8c8a0'; // когти
+    c.fillRect(4,43,2,5); c.fillRect(8,43,2,5); c.fillRect(38,43,2,5); c.fillRect(42,43,2,5);
+    // тело
+    ellipse(c,24,32,14,15,'#7a4226','#3a1e10');
+    c.fillStyle='#9a5a34'; c.fillRect(18,26,12,3); c.fillRect(18,32,12,3); c.fillRect(19,38,10,2);
+    // голова
+    ellipse(c,24,14,10,9,'#8a4a2a','#3a1e10');
+    // рога
+    c.fillStyle='#e0d4b0'; c.beginPath(); c.moveTo(15,9); c.lineTo(10,1); c.lineTo(19,6); c.fill();
+    c.beginPath(); c.moveTo(33,9); c.lineTo(38,1); c.lineTo(29,6); c.fill();
+    // глаза
+    c.fillStyle='#ffdd22'; c.fillRect(18,12,4,3); c.fillRect(26,12,4,3);
+    c.fillStyle='#300'; c.fillRect(20,12,1,3); c.fillRect(28,12,1,3);
+    // пасть
+    c.fillStyle='#200'; c.fillRect(18,18,12,3); c.fillStyle='#fff'; c.fillRect(19,18,2,2); c.fillRect(23,18,2,2); c.fillRect(27,18,2,2);
+  });
+}
+function demonDead(){
+  return makeSprite(48,64,c=>{
+    ellipse(c,24,58,20,5,'#5a1010');
+    ellipse(c,24,55,17,6,'#6b3a22','#3a1e10');
+    ellipse(c,10,56,7,4,'#8a4a2a','#3a1e10');
+    c.fillStyle='#e0d4b0'; c.fillRect(3,50,3,5);
+  });
+}
+function demonHurt(){
+  return makeSprite(48,64,c=>{
+    c.fillStyle='#a03020'; c.fillRect(14,46,8,16); c.fillRect(26,46,8,16);
+    c.fillRect(4,24,8,20); c.fillRect(36,24,8,20);
+    ellipse(c,24,32,14,15,'#b04a30','#5a1010');
+    ellipse(c,24,14,10,9,'#c05a3a','#5a1010');
+    c.fillStyle='#fff'; c.fillRect(18,12,4,3); c.fillRect(26,12,4,3);
+  });
+}
+
+// БОСС — белый, крупный
+function bossSprite(shield){
+  return makeSprite(96,112,c=>{
+    // ноги
+    c.fillStyle='#d8d8e0'; c.fillRect(28,82,16,26); c.fillRect(52,82,16,26);
+    c.fillStyle='#a0a0b0'; c.fillRect(24,104,22,7); c.fillRect(50,104,22,7);
+    // руки
+    c.fillStyle='#e8e8f0'; c.fillRect(4,40,18,40); c.fillRect(74,40,18,40);
+    c.fillStyle='#f8f8ff'; ellipse(c,13,82,10,8,'#f4f4fa','#9090a0'); ellipse(c,83,82,10,8,'#f4f4fa','#9090a0');
+    // тело
+    ellipse(c,48,58,30,30,'#f0f0f6','#8a8a9a');
+    c.strokeStyle='#c0c0cc'; c.lineWidth=2; c.beginPath(); c.moveTo(30,50); c.lineTo(66,50); c.moveTo(28,62); c.lineTo(68,62); c.moveTo(32,74); c.lineTo(64,74); c.stroke();
+    // плечи-наплечники
+    ellipse(c,20,40,14,10,'#e0e0ea','#8a8a9a'); ellipse(c,76,40,14,10,'#e0e0ea','#8a8a9a');
+    // голова
+    ellipse(c,48,22,17,16,'#fafaff','#8a8a9a');
+    // рога
+    c.fillStyle='#d0d0dc'; c.beginPath(); c.moveTo(33,14); c.lineTo(22,0); c.lineTo(40,9); c.fill();
+    c.beginPath(); c.moveTo(63,14); c.lineTo(74,0); c.lineTo(56,9); c.fill();
+    // глаза и пасть
+    c.fillStyle = shield ? '#40c8ff' : '#ff2020'; c.fillRect(38,19,7,4); c.fillRect(51,19,7,4);
+    c.fillStyle='#404050'; c.fillRect(38,29,20,4); c.fillStyle='#fff'; for(let i=0;i<5;i++) c.fillRect(39+i*4,29,2,3);
+    if (shield){
+      // щит — голубая полупрозрачная сфера
+      c.strokeStyle='rgba(80,200,255,0.95)'; c.lineWidth=3;
+      c.beginPath(); c.ellipse(48,56,45,54,0,0,Math.PI*2); c.stroke();
+      c.fillStyle='rgba(80,200,255,0.22)'; c.beginPath(); c.ellipse(48,56,44,53,0,0,Math.PI*2); c.fill();
+    }
+  });
+}
+function bossDead(){
+  return makeSprite(96,112,c=>{
+    ellipse(c,48,104,42,7,'#701818');
+    ellipse(c,48,98,36,11,'#e8e8f0','#8a8a9a');
+    ellipse(c,16,100,13,8,'#fafaff','#8a8a9a');
+  });
+}
+function pickupSprite(kind){
+  return makeSprite(32,32,c=>{
+    if (kind==='health'){
+      c.fillStyle='#eee'; c.fillRect(4,8,24,20); c.strokeStyle='#888'; c.strokeRect(4,8,24,20);
+      c.fillStyle='#d02020'; c.fillRect(13,11,6,14); c.fillRect(9,15,14,6);
+    } else {
+      c.fillStyle='#5a4a20'; c.fillRect(5,12,22,16); c.fillStyle='#c8a040'; c.fillRect(5,12,22,4);
+      c.fillStyle='#e0c060'; c.fillRect(12,8,3,6); c.fillRect(18,8,3,6);
+    }
+  });
+}
+function fireballSprite(){
+  return makeSprite(24,24,c=>{
+    const g = c.createRadialGradient(12,12,2,12,12,12);
+    g.addColorStop(0,'#ffffff'); g.addColorStop(0.4,'#ffd040'); g.addColorStop(1,'#ff4010');
+    c.fillStyle=g; c.beginPath(); c.arc(12,12,11,0,Math.PI*2); c.fill();
+  });
+}
+
+const SPR = {
+  demon:[demonSprite(0), demonSprite(1)], demonHurt: demonHurt(), demonDead: demonDead(),
+  boss: bossSprite(false), bossShield: bossSprite(true), bossDead: bossDead(),
+  health: pickupSprite('health'), ammo: pickupSprite('ammo'), fireball: fireballSprite(),
+};
+
+// ===================== Карты уровней =====================
+// '1'-'4' — стены с разными текстурами, 'X' — выход, 'P' — старт, 'E' — враг,
+// 'B' — босс, 'H' — аптечка, 'A' — патроны, '.' — пол
+const LEVELS = [
+  { name: 'Уровень 1 — Лабиринт', goal: 'Найдите зелёный выход', map: [
+    "111111111111111111111111",
+    "1P.....1.......1.......1",
+    "1.111.1.1.111.1.1.1111.1",
+    "1.1...1.1.1.A.1.1....1.1",
+    "1.1.111.1.1.111.1111.1.1",
+    "1...1...1.1...1......1.1",
+    "111.1.111.111.1.111111.1",
+    "1...1...1...E.1.1......1",
+    "1.11111.11111.1.1.1111.1",
+    "1.1...H.1.....1...1..E.1",
+    "1.1.111.1.1111111.1.11.1",
+    "1...1...1.1.....1.1....1",
+    "111.1.111.1.111.1.1111.1",
+    "1.E.1.....1.1.A.1....1.1",
+    "1.111.11111.1.111.11.1.1",
+    "1.....1...E.1.....1..1.1",
+    "1.11111.1.1.1111111.11.1",
+    "1.1.....1.1.......1....1",
+    "1.1.11111.11111.1.1111.1",
+    "1...1...A.......1.E..X.1",
+    "1.111.1.111111111111.111",
+    "1.....1..............H.1",
+    "111111111111111111111111",
+  ]},
+  { name: 'Уровень 2 — Арена', goal: 'Найдите зелёный выход (враги мешают пройти)', map: [
+    "22222222222222222222222222",
+    "2P.......................2",
+    "2........................2",
+    "2....2222........2222....2",
+    "2....2222...E....2222....2",
+    "2....2222........2222....2",
+    "2........................2",
+    "2...........22...........2",
+    "2..E........22........E..2",
+    "2........................2",
+    "2..A..................H..2",
+    "2........................2",
+    "2...........22...........2",
+    "2..E........22........E..2",
+    "2........................2",
+    "2....2222........2222....2",
+    "2....2222...E....2222....2",
+    "2....2222........2222....2",
+    "2..H..................A..2",
+    "2...........X............2",
+    "22222222222222222222222222",
+  ]},
+  { name: 'Уровень 3 — Узкие коридоры', goal: 'Пройдите коридоры и победите белого босса', map: [
+    "4444444444444444444444444",
+    "4P4.4...4.....4.....4...4",
+    "4.4.4.4.4.444.4.444.4.4.4",
+    "4.4...4.4.4.A.4...4.4.4.4",
+    "4.44444.4.4.44444.4.4.4.4",
+    "4.......4.4.....4.4...4.4",
+    "4444444.4.44444.4.44444.4",
+    "4.....4.4.....4.4.......4",
+    "4.444.4.44444.4.4444444.4",
+    "4.4E4.4.......4...H.....4",
+    "4.4.4.44444444444.44444.4",
+    "4.4.4.............4...4.4",
+    "4.4.44444444444.4.4.4.4.4",
+    "4.4...........4.4.4.4...4",
+    "4.44444444444.4.4.4.444.4",
+    "4.A...........4.4.4.4E..4",
+    "4444444444444.4.4.4.4...4",
+    "4.............4...4.444.4",
+    "4.44444444444444444.4...4",
+    "4...................4.4.4",
+    "4.4444444444444444444.4.4",
+    "4.....H.........A.....4.4",
+    "4..........B..........4.4",
+    "4.......................4",
+    "4.........X.............4",
+    "4444444444444444444444444",
+  ]},
+];
+
+// ===================== Состояние игры =====================
+const game = {
+  state: 'menu',        // menu | playing | levelcomplete | gameover | victory | paused
+  levelIndex: 0,
+  map: [], mapW: 0, mapH: 0,
+  player: null,
+  enemies: [], pickups: [], projectiles: [], effects: [],
+  boss: null,
+  time: 0, levelTime: 0,
+  kills: 0, totalEnemies: 0,
+  message: '', messageTime: 0,
+  exitLocked: false,
+  victoryTimer: 0,
+  weapon: { timer: 0, recoil: 0, flash: 0, bob: 0 },
+  damageFlash: 0, hitMarker: 0, teleportFlash: 0,
+  stats: [],
+};
+
+function isWallCell(x, y){
+  if (x < 0 || y < 0 || x >= game.mapW || y >= game.mapH) return true;
+  return WALL_CHARS.indexOf(game.map[y][x]) >= 0;
+}
+
+function loadLevel(i){
+  const L = LEVELS[i];
+  game.levelIndex = i;
+  game.map = L.map.map(row => row.split(''));
+  game.mapH = game.map.length; game.mapW = game.map[0].length;
+  game.enemies = []; game.pickups = []; game.projectiles = []; game.effects = [];
+  game.boss = null; game.levelTime = 0; game.kills = 0; game.totalEnemies = 0;
+  const p = game.player;
+  for (let y=0;y<game.mapH;y++) for (let x=0;x<game.mapW;x++){
+    const ch = game.map[y][x];
+    const cx = x + 0.5, cy = y + 0.5;
+    if (ch === 'P'){
+      p.x = cx; p.y = cy;
+      // смотрим в сторону открытого пространства
+      p.dirX = 1; p.dirY = 0;
+      if (isWallCell(x+1,y) && !isWallCell(x,y+1)) { p.dirX = 0; p.dirY = 1; }
+      else if (isWallCell(x+1,y) && !isWallCell(x,y-1)) { p.dirX = 0; p.dirY = -1; }
+      p.planeX = -p.dirY * FOV_PLANE; p.planeY = p.dirX * FOV_PLANE;
+      game.map[y][x] = '.';
+    } else if (ch === 'E'){
+      game.enemies.push(makeEnemy(cx, cy, false)); game.map[y][x] = '.';
+    } else if (ch === 'B'){
+      const b = makeEnemy(cx, cy, true); game.enemies.push(b); game.boss = b; game.map[y][x] = '.';
+    } else if (ch === 'H' || ch === 'A'){
+      game.pickups.push({ x: cx, y: cy, kind: ch === 'H' ? 'health' : 'ammo', taken: false }); game.map[y][x] = '.';
+    }
+  }
+  game.totalEnemies = game.enemies.length;
+  game.exitLocked = (i === 2);
+  p.health = Math.max(p.health, 60);   // между уровнями немного лечим
+  if (i === 0) p.health = 100;
+  p.ammo = Math.max(p.ammo, 25);
+  game.weapon.timer = 0;
+  showMessage(L.name, 3);
+}
+
+function makeEnemy(x, y, boss){
+  return {
+    x, y, boss, hp: boss ? 60 : 3, maxHp: boss ? 60 : 3,
+    state: 'idle', alive: true, hurtTime: 0, attackCd: 0, anim: Math.random()*10,
+    speed: boss ? 0.75 : 1.35, radius: boss ? 0.45 : 0.3,
+    shield: false, shieldTimer: boss ? 5 : 0, teleportTimer: boss ? 6 : 0, teleportFx: 0,
+    shootCd: 2.5, seesPlayer: false, deathTime: 0,
+  };
+}
+
+function newGame(){
+  game.player = { x: 1.5, y: 1.5, dirX: 1, dirY: 0, planeX: 0, planeY: FOV_PLANE, health: 100, ammo: 40, radius: 0.22 };
+  game.stats = [];
+  loadLevel(0);
+  game.state = 'playing';
+}
+
+function showMessage(text, t){ game.message = text; game.messageTime = t; }
+
+// ===================== Управление =====================
+const keys = {};
+let mouseDX = 0;
+window.addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (['Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Tab'].includes(e.code)) e.preventDefault();
+  if (e.code === 'Space') tryShoot();
+  if (e.code === 'Enter'){
+    if (game.state === 'menu' || game.state === 'gameover' || game.state === 'victory') { newGame(); lockPointer(); }
+    else if (game.state === 'levelcomplete') nextLevel();
+  }
+  if (e.code === 'KeyR' && (game.state === 'gameover' || game.state === 'victory')) { newGame(); }
+});
+window.addEventListener('keyup', e => { keys[e.code] = false; });
+window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+
+function lockPointer(){ if (canvas.requestPointerLock) { try { const r = canvas.requestPointerLock(); if (r && r.catch) r.catch(()=>{}); } catch(e){} } }
+canvas.addEventListener('mousedown', e => {
+  if (e.button !== 0) return;
+  if (game.state === 'menu' || game.state === 'gameover' || game.state === 'victory') { newGame(); lockPointer(); return; }
+  if (game.state === 'levelcomplete') { nextLevel(); lockPointer(); return; }
+  if (game.state === 'playing') {
+    if (document.pointerLockElement !== canvas) lockPointer();
+    tryShoot();
+  }
+});
+document.addEventListener('mousemove', e => {
+  if (document.pointerLockElement === canvas && game.state === 'playing') mouseDX += e.movementX || 0;
+});
+document.addEventListener('pointerlockchange', () => {
+  // потеря захвата мыши не ставит игру на паузу, но подсказка появится
+});
+
+function rotate(a){
+  const p = game.player;
+  const c = Math.cos(a), s = Math.sin(a);
+  const dx = p.dirX; p.dirX = dx * c - p.dirY * s; p.dirY = dx * s + p.dirY * c;
+  const px = p.planeX; p.planeX = px * c - p.planeY * s; p.planeY = px * s + p.planeY * c;
+}
+
+// Проверка столкновения круга с клетками стен
+function collides(x, y, r){
+  const x0 = Math.floor(x - r), x1 = Math.floor(x + r), y0 = Math.floor(y - r), y1 = Math.floor(y + r);
+  for (let cy = y0; cy <= y1; cy++) for (let cx = x0; cx <= x1; cx++){
+    if (isWallCell(cx, cy)){
+      const nx = clamp(x, cx, cx + 1), ny = clamp(y, cy, cy + 1);
+      const dx = x - nx, dy = y - ny;
+      if (dx*dx + dy*dy < r*r) return true;
+    }
+  }
+  return false;
+}
+function moveWithCollision(obj, dx, dy, r){
+  if (dx !== 0 && !collides(obj.x + dx, obj.y, r)) obj.x += dx;
+  if (dy !== 0 && !collides(obj.x, obj.y + dy, r)) obj.y += dy;
+}
+
+// Есть ли прямая видимость между двумя точками
+function lineOfSight(x0, y0, x1, y1){
+  const dx = x1 - x0, dy = y1 - y0;
+  const dist = Math.hypot(dx, dy);
+  const steps = Math.ceil(dist / 0.05);
+  for (let i = 1; i < steps; i++){
+    const t = i / steps;
+    if (isWallCell(Math.floor(x0 + dx * t), Math.floor(y0 + dy * t))) return false;
+  }
+  return true;
+}
+
+// ===================== Стрельба =====================
+function tryShoot(){
+  if (game.state !== 'playing') return;
+  const w = game.weapon;
+  if (w.timer > 0) return;
+  const p = game.player;
+  if (p.ammo <= 0){ showMessage('Нет патронов!', 1.2); w.timer = 0.3; sfx('empty'); return; }
+  p.ammo--;
+  w.timer = 0.32; w.recoil = 1; w.flash = 0.08;
+  sfx('shot');
+  // Попадание: ближайший живой враг, который находится в узком конусе перед игроком и виден
+  let best = null, bestD = Infinity;
+  for (const e of game.enemies){
+    if (!e.alive) continue;
+    const dx = e.x - p.x, dy = e.y - p.y;
+    const d = Math.hypot(dx, dy);
+    const fwd = dx * p.dirX + dy * p.dirY;
+    if (fwd <= 0) continue;
+    const side = Math.abs(dx * p.dirY - dy * p.dirX);
+    const hitR = e.boss ? 0.75 : 0.38;
+    if (side > hitR + d * 0.012) continue;
+    if (d < bestD && lineOfSight(p.x, p.y, e.x, e.y)) { best = e; bestD = d; }
+  }
+  if (best){
+    if (best.boss && best.shield){
+      showMessage('Щит босса поглотил выстрел!', 1.0);
+      game.effects.push({ x: best.x, y: best.y, t: 0.25, kind: 'shield' });
+      sfx('shield');
+    } else {
+      best.hp--;
+      best.hurtTime = 0.15;
+      game.hitMarker = 0.15;
+      if (best.state === 'idle') best.state = 'chase';
+      if (best.hp <= 0) killEnemy(best);
+      else sfx('hit');
+    }
+  }
+}
+
+function killEnemy(e){
+  e.alive = false; e.state = 'dead'; e.deathTime = 0;
+  game.kills++;
+  sfx('death');
+  if (e.boss){
+    game.exitLocked = false;
+    showMessage('Босс повержен!', 1.6);
+    game.victoryTimer = 1.6;   // короткая пауза, чтобы было видно падение босса
+  }
+}
+
+function victory(){
+  if (game.state !== 'playing') return;
+  game.stats.push(game.levelTime);
+  game.state = 'victory';
+  if (document.exitPointerLock) document.exitPointerLock();
+}
+function nextLevel(){
+  if (game.levelIndex + 1 < LEVELS.length){ loadLevel(game.levelIndex + 1); game.state = 'playing'; }
+  else victory();
+}
+function completeLevel(){
+  game.stats.push(game.levelTime);
+  game.state = 'levelcomplete';
+  if (document.exitPointerLock) document.exitPointerLock();
+}
+
+function damagePlayer(dmg){
+  const p = game.player;
+  if (game.state !== 'playing') return;
+  p.health -= dmg;
+  game.damageFlash = 0.35;
+  sfx('pain');
+  if (p.health <= 0){
+    p.health = 0;
+    game.state = 'gameover';
+    if (document.exitPointerLock) document.exitPointerLock();
+  }
+}
+
+// ===================== Обновление =====================
+function update(dt){
+  game.time += dt;
+  if (game.messageTime > 0) game.messageTime -= dt;
+  if (game.state !== 'playing') return;
+  const p = game.player;
+  game.levelTime += dt;
+  if (game.victoryTimer > 0){ game.victoryTimer -= dt; if (game.victoryTimer <= 0){ victory(); return; } }
+  const w = game.weapon;
+  w.timer = Math.max(0, w.timer - dt);
+  w.recoil = Math.max(0, w.recoil - dt * 4);
+  w.flash = Math.max(0, w.flash - dt);
+  game.damageFlash = Math.max(0, game.damageFlash - dt);
+  game.hitMarker = Math.max(0, game.hitMarker - dt);
+  game.teleportFlash = Math.max(0, game.teleportFlash - dt);
+
+  // Поворот: мышь + стрелки
+  let turn = mouseDX * 0.0025; mouseDX = 0;
+  if (keys['ArrowLeft']) turn -= 2.4 * dt;
+  if (keys['ArrowRight']) turn += 2.4 * dt;
+  if (turn) rotate(turn);
+
+  // Движение WASD (+ стрелки вверх/вниз)
+  let mf = 0, ms = 0;
+  if (keys['KeyW'] || keys['ArrowUp']) mf += 1;
+  if (keys['KeyS'] || keys['ArrowDown']) mf -= 1;
+  if (keys['KeyD']) ms += 1;
+  if (keys['KeyA']) ms -= 1;
+  const moving = mf !== 0 || ms !== 0;
+  if (moving){
+    const len = Math.hypot(mf, ms); mf /= len; ms /= len;
+    const sp = 3.2 * dt;
+    // вектор вправо = (-dirY, dirX)
+    const dx = (p.dirX * mf - p.dirY * ms) * sp;
+    const dy = (p.dirY * mf + p.dirX * ms) * sp;
+    moveWithCollision(p, dx, dy, p.radius);
+    w.bob += dt * 10;
+  } else w.bob += dt * 2;
+
+  // Подбор предметов
+  for (const it of game.pickups){
+    if (it.taken) continue;
+    if (Math.hypot(it.x - p.x, it.y - p.y) < 0.5){
+      if (it.kind === 'health'){
+        if (p.health >= 100) continue;
+        p.health = Math.min(100, p.health + 25); showMessage('+25 здоровья', 1.2);
+      } else { p.ammo += 12; showMessage('+12 патронов', 1.2); }
+      it.taken = true; sfx('pickup');
+    }
+  }
+
+  // Выход
+  const cx = Math.floor(p.x), cy = Math.floor(p.y);
+  for (let yy = cy-1; yy <= cy+1; yy++) for (let xx = cx-1; xx <= cx+1; xx++){
+    if (yy<0||xx<0||yy>=game.mapH||xx>=game.mapW) continue;
+    if (game.map[yy][xx] === 'X'){
+      const nx = clamp(p.x, xx, xx+1), ny = clamp(p.y, yy, yy+1);
+      if (Math.hypot(p.x-nx, p.y-ny) < 0.45){
+        if (game.exitLocked){ if (game.messageTime <= 0) showMessage('Выход закрыт: сначала победите босса!', 1.5); }
+        else if (game.levelIndex < 2) completeLevel();
+        else victory();
+      }
+    }
+  }
+
+  updateEnemies(dt);
+  updateProjectiles(dt);
+  for (const fx of game.effects) fx.t -= dt;
+  game.effects = game.effects.filter(f => f.t > 0);
+}
+
+function updateEnemies(dt){
+  const p = game.player;
+  for (const e of game.enemies){
+    e.anim += dt;
+    if (!e.alive){ e.deathTime += dt; continue; }
+    e.hurtTime = Math.max(0, e.hurtTime - dt);
+    e.attackCd = Math.max(0, e.attackCd - dt);
+    const dx = p.x - e.x, dy = p.y - e.y;
+    const d = Math.hypot(dx, dy);
+    e.seesPlayer = d < (e.boss ? 30 : 11) && lineOfSight(e.x, e.y, p.x, p.y);
+    if (e.state === 'idle' && (e.seesPlayer || d < 3)) e.state = 'chase';
+    if (e.state !== 'chase') continue;
+
+    if (e.boss){ updateBossSpecial(e, dt, d); }
+
+    const reach = e.boss ? 1.5 : 0.95;
+    if (d > reach){
+      // идём к игроку; если упёрлись — пробуем обойти
+      let mx = dx / d, my = dy / d;
+      if (!e.seesPlayer && !e.boss){
+        // без видимости — случайное блуждание не нужно, просто идём в сторону последней позиции через скольжение
+      }
+      const sp = e.speed * dt;
+      const ox = e.x, oy = e.y;
+      moveWithCollision(e, mx * sp, my * sp, e.radius);
+      if (Math.hypot(e.x - ox, e.y - oy) < sp * 0.3){
+        // скользим вдоль стены
+        const sgn = e.avoidDir || 1;
+        moveWithCollision(e, -my * sp * sgn, mx * sp * sgn, e.radius);
+        if (Math.random() < 0.01) e.avoidDir = -sgn;
+      }
+      // не налезать на игрока
+    } else if (e.attackCd <= 0){
+      e.attackCd = e.boss ? 1.4 : 1.0;
+      damagePlayer(e.boss ? 18 : 8);
+    }
+
+    // босс стреляет огненными шарами, когда видит игрока издалека
+    if (e.boss && e.seesPlayer && d > 2.5){
+      e.shootCd -= dt;
+      if (e.shootCd <= 0){
+        e.shootCd = 2.6;
+        const sp = 3.0;
+        game.projectiles.push({ x: e.x + dx/d*0.6, y: e.y + dy/d*0.6, vx: dx/d*sp, vy: dy/d*sp, life: 6 });
+        sfx('fireball');
+      }
+    }
+  }
+  // враги не проходят сквозь друг друга
+  for (let i=0;i<game.enemies.length;i++) for (let j=i+1;j<game.enemies.length;j++){
+    const a = game.enemies[i], b = game.enemies[j];
+    if (!a.alive || !b.alive) continue;
+    const dx = b.x-a.x, dy = b.y-a.y, d = Math.hypot(dx,dy), min = a.radius + b.radius;
+    if (d > 0 && d < min){ const push = (min-d)/2; b.x += dx/d*push; b.y += dy/d*push; a.x -= dx/d*push; a.y -= dy/d*push; }
+  }
+}
+
+// Особая механика босса: щит и телепортация
+function updateBossSpecial(b, dt, d){
+  b.shieldTimer -= dt;
+  if (b.shieldTimer <= 0){
+    b.shield = !b.shield;
+    b.shieldTimer = b.shield ? 3.0 : 5.0;   // 5 с уязвим, 3 с под щитом
+    if (b.shield) showMessage('Босс активировал щит!', 1.5);
+    else showMessage('Щит босса отключён — стреляйте!', 1.5);
+  }
+  b.teleportTimer -= dt;
+  b.teleportFx = Math.max(0, b.teleportFx - dt);
+  if (b.teleportTimer <= 0){
+    b.teleportTimer = 7 + Math.random() * 3;
+    teleportBoss(b);
+  }
+}
+
+function teleportBoss(b){
+  const p = game.player;
+  const candidates = [];
+  // босс телепортируется в пределах своей комнаты (нижняя часть карты 3 уровня)
+  for (let y = 0; y < game.mapH; y++) for (let x = 0; x < game.mapW; x++){
+    if (isWallCell(x, y) || game.map[y][x] === 'X') continue;
+    if (game.levelIndex === 2 && y < 21) continue;
+    const cx = x + 0.5, cy = y + 0.5;
+    const dp = Math.hypot(cx - p.x, cy - p.y);
+    if (dp < 3.0) continue;
+    if (collides(cx, cy, b.radius + 0.05)) continue;
+    candidates.push([cx, cy]);
+  }
+  if (!candidates.length) return;
+  const [nx, ny] = candidates[Math.floor(Math.random() * candidates.length)];
+  game.effects.push({ x: b.x, y: b.y, t: 0.5, kind: 'teleport' });
+  b.x = nx; b.y = ny;
+  b.teleportFx = 0.5;
+  game.effects.push({ x: nx, y: ny, t: 0.5, kind: 'teleport' });
+  sfx('teleport');
+}
+
+function updateProjectiles(dt){
+  const p = game.player;
+  for (const pr of game.projectiles){
+    pr.life -= dt;
+    pr.x += pr.vx * dt; pr.y += pr.vy * dt;
+    if (isWallCell(Math.floor(pr.x), Math.floor(pr.y))) { pr.life = 0; continue; }
+    if (Math.hypot(pr.x - p.x, pr.y - p.y) < 0.35){ pr.life = 0; damagePlayer(12); }
+  }
+  game.projectiles = game.projectiles.filter(pr => pr.life > 0);
+}
+
+// ===================== Звук (синтез через WebAudio, без файлов) =====================
+let audioCtx = null;
+function sfx(kind){
+  try {
+    if (!audioCtx) { const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return; audioCtx = new AC(); }
+    if (audioCtx.state === 'suspended') audioCtx.resume().catch(()=>{});
+    const t = audioCtx.currentTime;
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    const conf = {
+      shot: ['square', 180, 50, 0.12, 0.15], empty: ['square', 90, 80, 0.05, 0.05],
+      hit: ['sawtooth', 300, 120, 0.08, 0.08], death: ['sawtooth', 200, 40, 0.35, 0.12],
+      pain: ['sawtooth', 140, 70, 0.2, 0.12], pickup: ['sine', 500, 900, 0.15, 0.1],
+      shield: ['sine', 1200, 700, 0.15, 0.08], fireball: ['triangle', 400, 150, 0.25, 0.08],
+      teleport: ['sine', 200, 1400, 0.4, 0.1],
+    }[kind] || ['sine', 440, 440, 0.1, 0.05];
+    o.type = conf[0]; o.frequency.setValueAtTime(conf[1], t); o.frequency.exponentialRampToValueAtTime(conf[2], t + conf[3]);
+    g.gain.setValueAtTime(conf[4], t); g.gain.exponentialRampToValueAtTime(0.001, t + conf[3]);
+    o.connect(g); g.connect(audioCtx.destination); o.start(t); o.stop(t + conf[3] + 0.02);
+  } catch (e) { /* звук не критичен */ }
+}
+
+// ===================== Рендеринг =====================
+function shade(c, f){
+  const r = c & 255, g = (c >> 8) & 255, b = (c >> 16) & 255;
+  return (255<<24) | ((b*f)<<16) | ((g*f)<<8) | (r*f);
+}
+
+function renderWorld(){
+  const p = game.player;
+  const st = LEVEL_STYLE[game.levelIndex];
+  const half = VH / 2;
+
+  // Потолок и пол: затенение по расстоянию до ряда (классический приём)
+  for (let y = 0; y < VH; y++){
+    const isFloor = y >= half;
+    const rowDist = isFloor ? (0.5 * VH) / (y - half + 0.5) : (0.5 * VH) / (half - y + 0.5);
+    let f = 1 / (1 + rowDist * 0.22);
+    const fog = clamp(rowDist / (st.fogDist * 1.3), 0, 1);
+    const base = isFloor ? st.floor : st.ceil;
+    const r = (base[0]*f) * (1-fog) + st.fog[0]*fog;
+    const g = (base[1]*f) * (1-fog) + st.fog[1]*fog;
+    const b = (base[2]*f) * (1-fog) + st.fog[2]*fog;
+    const col = pack(r, g, b);
+    buf32.fill(col, y * W, y * W + W);
+  }
+
+  // Стены: raycasting методом DDA
+  for (let x = 0; x < W; x++){
+    const cameraX = 2 * x / W - 1;
+    const rayX = p.dirX + p.planeX * cameraX;
+    const rayY = p.dirY + p.planeY * cameraX;
+    let mapX = Math.floor(p.x), mapY = Math.floor(p.y);
+    const deltaX = Math.abs(1 / rayX), deltaY = Math.abs(1 / rayY);
+    let stepX, stepY, sideX, sideY;
+    if (rayX < 0){ stepX = -1; sideX = (p.x - mapX) * deltaX; } else { stepX = 1; sideX = (mapX + 1 - p.x) * deltaX; }
+    if (rayY < 0){ stepY = -1; sideY = (p.y - mapY) * deltaY; } else { stepY = 1; sideY = (mapY + 1 - p.y) * deltaY; }
+    let side = 0, ch = '1', guard = 0;
+    while (guard++ < 128){
+      if (sideX < sideY){ sideX += deltaX; mapX += stepX; side = 0; }
+      else { sideY += deltaY; mapY += stepY; side = 1; }
+      if (mapX < 0 || mapY < 0 || mapX >= game.mapW || mapY >= game.mapH){ ch = '1'; break; }
+      const c = game.map[mapY][mapX];
+      if (WALL_CHARS.indexOf(c) >= 0){ ch = c; break; }
+    }
+    let perp = side === 0 ? sideX - deltaX : sideY - deltaY;
+    if (perp < 0.0001) perp = 0.0001;
+    zbuf[x] = perp;
+    const lineH = Math.floor(VH / perp);
+    let y0 = Math.floor(-lineH / 2 + half), y1 = Math.floor(lineH / 2 + half);
+    const drawStart = Math.max(0, y0), drawEnd = Math.min(VH - 1, y1);
+
+    let wallX = side === 0 ? p.y + perp * rayY : p.x + perp * rayX;
+    wallX -= Math.floor(wallX);
+    let texX = Math.floor(wallX * TEX);
+    if (side === 0 && rayX > 0) texX = TEX - texX - 1;
+    if (side === 1 && rayY < 0) texX = TEX - texX - 1;
+    const tex = WALL_TEX[ch] || WALL_TEX['1'];
+
+    let light = 1 / (1 + perp * perp * 0.035);
+    if (side === 1) light *= 0.72;
+    const fog = clamp(perp / st.fogDist, 0, 1) * 0.9;
+    const step = TEX / lineH;
+    let texPos = (drawStart - y0) * step;
+    for (let y = drawStart; y <= drawEnd; y++){
+      const texY = (texPos | 0) & (TEX - 1);
+      texPos += step;
+      let c = tex[texY * TEX + texX];
+      let r = (c & 255) * light, g = ((c >> 8) & 255) * light, b = ((c >> 16) & 255) * light;
+      if (fog > 0){ r = r*(1-fog) + st.fog[0]*fog; g = g*(1-fog) + st.fog[1]*fog; b = b*(1-fog) + st.fog[2]*fog; }
+      buf32[y * W + x] = (255<<24) | (b<<16) | (g<<8) | r;
+    }
+  }
+}
+
+// Список спрайтов для отрисовки
+function collectSprites(){
+  const list = [];
+  for (const e of game.enemies){
+    let spr, scale = 1, vOff = 0;
+    if (e.boss){
+      if (!e.alive){ spr = SPR.bossDead; }
+      else spr = e.shield ? SPR.bossShield : SPR.boss;
+      scale = 1.1;
+    } else {
+      if (!e.alive) spr = SPR.demonDead;
+      else if (e.hurtTime > 0) spr = SPR.demonHurt;
+      else spr = SPR.demon[(e.anim * (e.state === 'chase' ? 4 : 1.5) | 0) % 2];
+      scale = 0.85;
+    }
+    list.push({ x: e.x, y: e.y, spr, scale, tint: e.teleportFx > 0 ? 1 : 0 });
+  }
+  for (const it of game.pickups) if (!it.taken) list.push({ x: it.x, y: it.y, spr: it.kind === 'health' ? SPR.health : SPR.ammo, scale: 0.45, floor: true });
+  for (const pr of game.projectiles) list.push({ x: pr.x, y: pr.y, spr: SPR.fireball, scale: 0.35, bright: true });
+  for (const fx of game.effects) if (fx.kind === 'teleport') list.push({ x: fx.x, y: fx.y, spr: SPR.fireball, scale: 1.6, bright: true, alpha: fx.t * 2 });
+  return list;
+}
+
+function renderSprites(){
+  const p = game.player;
+  const st = LEVEL_STYLE[game.levelIndex];
+  const list = collectSprites();
+  for (const s of list){ const dx = s.x - p.x, dy = s.y - p.y; s.dist = dx*dx + dy*dy; }
+  list.sort((a, b) => b.dist - a.dist);
+  const invDet = 1.0 / (p.planeX * p.dirY - p.dirX * p.planeY);
+  for (const s of list){
+    const sx = s.x - p.x, sy = s.y - p.y;
+    const tx = invDet * (p.dirY * sx - p.dirX * sy);
+    const ty = invDet * (-p.planeY * sx + p.planeX * sy);
+    if (ty <= 0.08) continue;
+    const spr = s.spr;
+    const screenX = Math.floor((W / 2) * (1 + tx / ty));
+    const fullH = Math.abs(Math.floor(VH / ty));
+    const sprH = Math.floor(fullH * s.scale * (spr.h / 64));
+    const sprW = Math.floor(fullH * s.scale * (spr.w / 64));
+    // низ спрайта стоит на полу; предметы лежат ниже
+    const bottom = Math.floor(VH / 2 + fullH / 2) - (s.floor ? 0 : 0);
+    const y0 = bottom - sprH;
+    const x0 = Math.floor(screenX - sprW / 2);
+    let light = s.bright ? 1 : 1 / (1 + ty * ty * 0.03);
+    const fog = s.bright ? 0 : clamp(ty / st.fogDist, 0, 1) * 0.9;
+    const alpha = s.alpha !== undefined ? clamp(s.alpha, 0, 1) : 1;
+    for (let x = Math.max(0, x0); x < Math.min(W, x0 + sprW); x++){
+      if (ty >= zbuf[x]) continue;            // проверка глубины: стена ближе
+      const texX = Math.floor((x - x0) * spr.w / sprW);
+      for (let y = Math.max(0, y0); y < Math.min(VH, y0 + sprH); y++){
+        const texY = Math.floor((y - y0) * spr.h / sprH);
+        const c = spr.data[texY * spr.w + texX];
+        if (c === 0) continue;
+        let r = (c & 255) * light, g = ((c >> 8) & 255) * light, b = ((c >> 16) & 255) * light;
+        if (s.tint){ r = Math.min(255, r + 80); g = Math.min(255, g + 80); b = 255; }
+        if (fog > 0){ r = r*(1-fog) + st.fog[0]*fog; g = g*(1-fog) + st.fog[1]*fog; b = b*(1-fog) + st.fog[2]*fog; }
+        const idx = y * W + x;
+        if (alpha < 1){
+          const o = buf32[idx];
+          r = r*alpha + (o & 255)*(1-alpha); g = g*alpha + ((o>>8)&255)*(1-alpha); b = b*alpha + ((o>>16)&255)*(1-alpha);
+        }
+        buf32[idx] = (255<<24) | (b<<16) | (g<<8) | r;
+      }
+    }
+  }
+}
+
+// Отрисовка пиксельного буфера, затем HUD и оружие поверх
+function render(){
+  if (game.state === 'menu' || !game.player){
+    ctx.fillStyle = '#0a0606'; ctx.fillRect(0, 0, W, H);
+  } else {
+    renderWorld();
+    renderSprites();
+    ctx.putImageData(screenImg, 0, 0);
+    if (game.damageFlash > 0){ ctx.fillStyle = `rgba(200,0,0,${game.damageFlash * 0.9})`; ctx.fillRect(0, 0, W, VH); }
+    drawWeapon();
+    drawCrosshair();
+    drawHUD();
+  }
+  drawOverlays();
+}
+
+function drawCrosshair(){
+  const cx = W/2, cy = VH/2;
+  ctx.strokeStyle = game.hitMarker > 0 ? '#ff3030' : 'rgba(255,255,255,0.8)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(cx-10, cy); ctx.lineTo(cx-4, cy); ctx.moveTo(cx+4, cy); ctx.lineTo(cx+10, cy);
+  ctx.moveTo(cx, cy-10); ctx.lineTo(cx, cy-4); ctx.moveTo(cx, cy+4); ctx.lineTo(cx, cy+10);
+  ctx.stroke();
+}
+
+// Оружие внизу экрана (двуствольный дробовик), рисуется фигурами
+function drawWeapon(){
+  const w = game.weapon;
+  const bobX = Math.sin(w.bob) * 6, bobY = Math.abs(Math.cos(w.bob)) * 5;
+  const rec = w.recoil * 36;
+  const cx = W/2 + 40 + bobX, base = VH + bobY + rec;   // чуть правее центра, как в классике
+  ctx.save();
+  // правая рука и предплечье
+  ctx.fillStyle = '#3f5a2c';
+  ctx.beginPath(); ctx.moveTo(cx+30, base+4); ctx.lineTo(cx+120, base+10); ctx.lineTo(cx+130, VH+60); ctx.lineTo(cx+20, VH+60); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#c89878';
+  ctx.beginPath(); ctx.ellipse(cx+34, base-18, 30, 24, -0.5, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = '#a87a5c'; ctx.fillRect(cx+8, base-30, 50, 4);
+  // левая рука на цевье
+  ctx.fillStyle = '#3f5a2c';
+  ctx.beginPath(); ctx.moveTo(cx-30, base-20); ctx.lineTo(cx-80, base+40); ctx.lineTo(cx-50, VH+60); ctx.lineTo(cx-5, VH+60); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#c89878';
+  ctx.beginPath(); ctx.ellipse(cx-26, base-40, 16, 20, 0.3, 0, Math.PI*2); ctx.fill();
+
+  // стволы (вид сверху-сзади): два ствола рядом
+  const top = base - 150, bw = 22;
+  for (const off of [-bw, 0]){
+    const g = ctx.createLinearGradient(cx+off, 0, cx+off+bw, 0);
+    g.addColorStop(0, '#1c1c20'); g.addColorStop(0.35, '#7d7d86'); g.addColorStop(0.6, '#a0a0aa'); g.addColorStop(1, '#1c1c20');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.moveTo(cx+off+2, top); ctx.lineTo(cx+off+bw-2, top); ctx.lineTo(cx+off+bw+1, base-50); ctx.lineTo(cx+off-1, base-50); ctx.closePath(); ctx.fill();
+  }
+  // дульные срезы
+  ctx.fillStyle = '#55555c';
+  ctx.beginPath(); ctx.ellipse(cx-bw/2, top+1, bw/2-1, 4, 0, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(cx+bw/2, top+1, bw/2-1, 4, 0, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = '#050505';
+  ctx.beginPath(); ctx.ellipse(cx-bw/2, top+1, bw/2-4, 2.5, 0, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(cx+bw/2, top+1, bw/2-4, 2.5, 0, 0, Math.PI*2); ctx.fill();
+  // мушка
+  ctx.fillStyle = '#c0a060'; ctx.fillRect(cx-1.5, top-3, 3, 4);
+
+  // вспышка выстрела
+  if (w.flash > 0){
+    const fy = top - 10;
+    ctx.fillStyle = 'rgba(255,170,40,0.85)';
+    ctx.beginPath();
+    for (let i = 0; i < 14; i++){ const a = i/14*Math.PI*2, r = i%2 ? 20 : 58; ctx.lineTo(cx + Math.cos(a)*r*1.2, fy + Math.sin(a)*r*0.8); }
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255,240,180,0.95)'; ctx.beginPath(); ctx.ellipse(cx, fy, 22, 16, 0, 0, Math.PI*2); ctx.fill();
+  }
+
+  // деревянное цевьё
+  const wood = ctx.createLinearGradient(cx-30, 0, cx+30, 0);
+  wood.addColorStop(0, '#4a2a12'); wood.addColorStop(0.5, '#8a5428'); wood.addColorStop(1, '#4a2a12');
+  ctx.fillStyle = wood; ctx.fillRect(cx-30, base-58, 60, 26);
+  ctx.fillStyle = 'rgba(0,0,0,0.25)'; for (let i=0;i<3;i++) ctx.fillRect(cx-30, base-52+i*7, 60, 2);
+  // ствольная коробка
+  const met = ctx.createLinearGradient(cx-36, 0, cx+36, 0);
+  met.addColorStop(0, '#1e1e22'); met.addColorStop(0.5, '#5a5a62'); met.addColorStop(1, '#1e1e22');
+  ctx.fillStyle = met; ctx.fillRect(cx-36, base-34, 72, 40);
+  ctx.fillStyle = '#888'; ctx.fillRect(cx+24, base-26, 8, 4);
+  ctx.restore();
+}
+
+function drawHUD(){
+  const p = game.player;
+  ctx.fillStyle = '#2b2b2f'; ctx.fillRect(0, VH, W, HUD);
+  ctx.fillStyle = '#55555c'; ctx.fillRect(0, VH, W, 3);
+  ctx.textBaseline = 'middle';
+
+  // Патроны
+  ctx.fillStyle = '#d8b040'; ctx.font = 'bold 36px Arial'; ctx.textAlign = 'left';
+  ctx.fillText(String(p.ammo), 24, VH + 34);
+  ctx.fillStyle = '#aaa'; ctx.font = '13px Arial'; ctx.fillText('ПАТРОНЫ', 24, VH + 60);
+
+  // Здоровье — полоска
+  const hx = 170, hw = 220, hy = VH + 18, hh = 26;
+  ctx.fillStyle = '#111'; ctx.fillRect(hx, hy, hw, hh);
+  const hpw = Math.round(hw * p.health / 100);
+  ctx.fillStyle = p.health > 50 ? '#30b030' : (p.health > 25 ? '#d0a020' : '#d02020');
+  ctx.fillRect(hx+2, hy+2, Math.max(0, (hw-4) * clamp(p.health,0,100) / 100), hh-4);
+  ctx.strokeStyle = '#777'; ctx.lineWidth = 2; ctx.strokeRect(hx, hy, hw, hh);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 16px Arial'; ctx.textAlign = 'center';
+  ctx.fillText(Math.ceil(clamp(p.health,0,100)) + '%', hx + hw/2, hy + hh/2 + 1);
+  ctx.fillStyle = '#aaa'; ctx.font = '13px Arial'; ctx.fillText('ЗДОРОВЬЕ', hx + hw/2, VH + 60);
+
+  // Уровень и враги
+  ctx.textAlign = 'right'; ctx.fillStyle = '#ddd'; ctx.font = 'bold 16px Arial';
+  ctx.fillText(LEVELS[game.levelIndex].name, W - 20, VH + 24);
+  ctx.fillStyle = '#aaa'; ctx.font = '14px Arial';
+  ctx.fillText('Врагов убито: ' + game.kills + ' / ' + game.totalEnemies, W - 20, VH + 50);
+
+  // Полоска здоровья босса
+  if (game.boss){
+    const b = game.boss;
+    const bw = 420, bx = (W - bw)/2, by = 14;
+    ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillRect(bx-4, by-4, bw+8, 40);
+    ctx.fillStyle = '#222'; ctx.fillRect(bx, by+14, bw, 16);
+    ctx.fillStyle = b.alive ? (b.shield ? '#40b8ff' : '#e8e8f0') : '#555';
+    ctx.fillRect(bx, by+14, bw * Math.max(0, b.hp) / b.maxHp, 16);
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.strokeRect(bx, by+14, bw, 16);
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 13px Arial'; ctx.textAlign = 'center';
+    ctx.fillText('БЕЛЫЙ БОСС' + (b.shield ? '  [ЩИТ]' : '') + (b.alive ? '' : '  — ПОВЕРЖЕН'), W/2, by + 6);
+  }
+
+  // Сообщения
+  if (game.messageTime > 0){
+    ctx.font = 'bold 22px Arial'; ctx.textAlign = 'center';
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    const tw = ctx.measureText(game.message).width;
+    const my = game.boss ? 70 : 30;
+    ctx.fillRect(W/2 - tw/2 - 12, my - 16, tw + 24, 32);
+    ctx.fillStyle = '#ffe080'; ctx.fillText(game.message, W/2, my);
+  }
+
+  // Подсказка цели уровня (слева вверху)
+  ctx.textAlign = 'left'; ctx.font = '13px Arial'; ctx.fillStyle = 'rgba(255,255,255,0.75)';
+  ctx.fillText(LEVELS[game.levelIndex].goal, 10, game.boss ? 70 : 14);
+  if (document.pointerLockElement !== canvas){
+    ctx.fillStyle = 'rgba(255,255,255,0.6)';
+    ctx.fillText('Кликните по экрану, чтобы захватить мышь. Обзор: мышь или ← →', 10, VH - 12);
+  }
+}
+
+function overlayBox(title, color, lines){
+  ctx.fillStyle = 'rgba(0,0,0,0.72)'; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = color; ctx.font = 'bold 64px Arial';
+  ctx.fillText(title, W/2, 150);
+  ctx.fillStyle = '#eee'; ctx.font = '22px Arial';
+  lines.forEach((l, i) => ctx.fillText(l, W/2, 230 + i * 36));
+}
+
+function drawOverlays(){
+  ctx.textBaseline = 'middle';
+  if (game.state === 'menu'){
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#b02020'; ctx.font = 'bold 84px Arial'; ctx.fillText('БУНКЕР', W/2, 120);
+    ctx.fillStyle = '#ddd'; ctx.font = '24px Arial'; ctx.fillText('Шутер в стиле DOOM — 3 уровня', W/2, 185);
+    ctx.font = '19px Arial'; ctx.fillStyle = '#bbb';
+    const lines = ['WASD — движение, мышь или ← → — обзор', 'ЛКМ или Пробел — стрельба', 'Соберите аптечки и патроны, найдите зелёный выход', 'На третьем уровне вас ждёт белый босс'];
+    lines.forEach((l, i) => ctx.fillText(l, W/2, 250 + i*32));
+    ctx.fillStyle = '#ffe080'; ctx.font = 'bold 26px Arial';
+    if (Math.floor(game.time * 2) % 2 === 0) ctx.fillText('Нажмите, чтобы начать', W/2, 420);
+  } else if (game.state === 'gameover'){
+    overlayBox('ВЫ ПОГИБЛИ', '#d02020', ['Вас одолели в бункере.', 'Уровень: ' + (game.levelIndex + 1) + ' из 3', '', 'Нажмите или Enter, чтобы начать заново']);
+  } else if (game.state === 'victory'){
+    const total = game.stats.reduce((a, b) => a + b, 0);
+    overlayBox('ПОБЕДА!', '#40d040', ['Белый босс повержен, бункер очищен!', 'Время прохождения: ' + formatTime(total), '', 'Нажмите или Enter, чтобы сыграть ещё раз']);
+  } else if (game.state === 'levelcomplete'){
+    overlayBox('УРОВЕНЬ ПРОЙДЕН', '#ffe080', [LEVELS[game.levelIndex].name, 'Время: ' + formatTime(game.levelTime), '', 'Нажмите или Enter — следующий уровень']);
+  }
+}
+function formatTime(s){ s = Math.floor(s); return Math.floor(s/60) + ':' + String(s%60).padStart(2, '0'); }
+
+// ===================== Главный цикл =====================
+let last = performance.now();
+function loop(now){
+  let dt = (now - last) / 1000; last = now;
+  if (dt > 0.05) dt = 0.05;
+  update(dt);
+  render();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+// Доступ для отладки и автотестов
+window.game = game;
+window.gameAPI = { newGame, loadLevel, update, render, tryShoot, nextLevel, damagePlayer, keys, teleportBoss, isWallCell, lineOfSight, LEVELS, SPR };
+})();
+</script>
+</body>
+</html>
